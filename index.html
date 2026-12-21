@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>3MLND — план денег</title>
+<meta name="claude:search" content="Личный план денег в виде таблицы: доходы, отчисления и расходы по пятидневкам или по дням на месяцы вперёд. Доход раскладывается по конвертам, траты привязываются к доходам, в шапке видно, сколько на руках, сколько нужно заработать и сколько свободно до следующего дохода. Похоже на бюджет в Google Таблицах.">
+<!-- значок вкладки: «3» градиентом от чёрного к зелёному (то же, что icon.svg; встроен, чтобы работал и с file://) -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E %3Cdefs%3E %3ClinearGradient id=%22g%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22%3E %3Cstop offset=%220%22 stop-color=%22%230b0d12%22/%3E %3Cstop offset=%22.45%22 stop-color=%22%2314532d%22/%3E %3Cstop offset=%221%22 stop-color=%22%2322c55e%22/%3E %3C/linearGradient%3E %3C/defs%3E %3Ctext x=%2232%22 y=%2255%22 text-anchor=%22middle%22 font-family=%22-apple-system, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif%22 font-size=%2266%22 font-weight=%22900%22 fill=%22url(%23g)%22%3E3%3C/text%3E %3C/svg%3E">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">3MLND</div>
+  <div class="tools">
+    <input id="search" class="search" type="search" placeholder="Найти статью…" autocomplete="off">
+    <button id="bToday" title="К текущему периоду">Сегодня</button>
+    <button id="bUndo" class="icon" title="Отменить (⌘Z)">↶</button>
+    <button id="bRedo" class="icon" title="Повторить (⇧⌘Z)">↷</button>
+    <button id="bMore" title="Ещё">Ещё ▾</button>
+  </div>
+  <div id="tiles" class="tiles"></div>
+</header>
+
+<section id="inspector" class="inspector" hidden></section>
+
+<main id="wrap" class="wrap" tabindex="0">
+  <div id="sheet" class="sheet"></div>
+</main>
+
+<section id="chart" class="chart" hidden>
+  <svg id="chartSvg" aria-label="Остаток по периодам"></svg>
+  <div id="chartTip" class="chart-tip" hidden></div>
+</section>
+
+<footer class="hint">
+  <span><kbd>Ввод</kbd> / двойной клик — править</span>
+  <span>Кружок в ячейке или <kbd>Пробел</kbd> — план → факт</span>
+  <span>Перетащи — перенести, с <kbd>⌥</kbd> — копия</span>
+  <span><kbd>⌘X</kbd> <kbd>⌘V</kbd> · <kbd>⌘Z</kbd> — отменить</span>
+  <span><kbd>~20000</kbd> или <kbd>20к</kbd> — «может быть»</span>
+  <span>Правый клик — меню ячейки</span>
+</footer>
+
+<div id="menu" class="menu" hidden></div>
+<div id="toast" class="toast"></div>
+<dialog id="dlg"></dialog>
+<input type="file" id="fileIn" accept=".json,.js,application/json,text/javascript" hidden>
+
+<script src="js/data.enc.js"></script>
+<script src="js/lock.js"></script>
+</body>
+</html>

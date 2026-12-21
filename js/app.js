@@ -17,8 +17,8 @@
   function normalize(s) {
     s.settings = Object.assign({}, window.MLND_SEED.settings, s.settings || {});
     s.settings.grain = M.grainOf(s.settings);
-    // еда и бензин по умолчанию выключены: расходы ставим сами, под доходы
-    if (s.settings.lifeOff === undefined) s.settings.lifeOff = true;
+    // еда и бензин по умолчанию считаются; выключить можно в «Ещё»
+    if (s.settings.lifeOff === undefined) s.settings.lifeOff = false;
     s.rows.forEach(r => {
       r.cells = r.cells || {}; r.done = r.done || {}; r.notes = r.notes || {}; r.rules = r.rules || [];
       r.rules.forEach(x => { if (!isNum(x.day)) x.day = M.ruleDay(x); delete x.pos; });
@@ -931,6 +931,8 @@
     if (editing) commitEdit(0, 0, true);
     const r = +el.dataset.r, c = +el.dataset.c, R = rect();
     e.preventDefault(); wrap.focus({ preventScroll: true });
+    // за название статьи — перетащить строку выше/ниже (в своём разделе)
+    if (VC[c].k === 'name' && !e.shiftKey && DR[r]) { setSel(r, c); drag = { mode: 'row', r, y: e.clientY, moved: false, to: null }; return; }
     if (document.activeElement && insp.contains(document.activeElement)) document.activeElement.blur();
     const inside = R && r >= R.r0 && r <= R.r1 && c >= R.c0 && c <= R.c1 && rangeCells(R).length && !e.shiftKey;
     if (inside) { drag = { mode: 'move', r, c, moved: false, dRow: 0, dPer: 0, x: e.clientX, y: e.clientY }; return; }
@@ -941,6 +943,13 @@
     if (!drag) return;
     const t = document.elementFromPoint(e.clientX, e.clientY), el = cellFrom(t);
     if (drag.mode === 'select') { if (el) { sel.r1 = +el.dataset.r; sel.c1 = +el.dataset.c; paintSel(); } return; }
+    if (drag.mode === 'row') {
+      if (!drag.moved && Math.abs(e.clientY - drag.y) < 5) return;
+      drag.moved = true; document.body.classList.add('moving-row');
+      if (el) { const to = +el.dataset.r; drag.to = DR[to] && DR[to].section === DR[drag.r].section ? to : drag.to; }
+      showRowDrop();
+      return;
+    }
     if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return;
     drag.moved = true; document.body.classList.add('moving');
     if (el) { const p0 = periodOfCol(drag.c), p1 = periodOfCol(+el.dataset.c); if (p0 != null && p1 != null) { drag.dRow = +el.dataset.r - drag.r; drag.dPer = p1 - p0; } }
@@ -949,6 +958,11 @@
   document.addEventListener('mouseup', e => {
     if (!drag) return;
     const d = drag; drag = null; document.body.classList.remove('moving');
+    if (d.mode === 'row') {
+      document.body.classList.remove('moving-row'); showRowDrop();
+      if (d.moved && d.to != null && d.to !== d.r) moveRowTo(d.r, d.to);
+      return;
+    }
     sheet.querySelectorAll('.drop').forEach(el => el.classList.remove('drop'));
     if (d.mode === 'select') { renderInspector(); return; }
     if (sel) paintCross(sel.r1, sel.c1);
@@ -1096,6 +1110,20 @@
     const ri = DR.findIndex(r => r.id === id);
     if (ri < 0) return;
     setSel(ri, 0); scrollToCell(ri, 0); startEdit();
+  }
+  function showRowDrop() {
+    sheet.querySelectorAll('.rd-up,.rd-down').forEach(x => x.classList.remove('rd-up', 'rd-down'));
+    if (!drag || drag.mode !== 'row' || !drag.moved || drag.to == null || drag.to === drag.r) return;
+    const cls = drag.to < drag.r ? 'rd-up' : 'rd-down';
+    sheet.querySelectorAll(`[data-r="${drag.to}"]`).forEach(x => x.classList.add(cls));
+  }
+  function moveRowTo(from, to) {
+    const r = DR[from], tgt = DR[to]; if (!r || !tgt || r.section !== tgt.section) return;
+    mutate(`«${r.name}» → ${to < from ? 'выше' : 'ниже'} «${tgt.name}»`, () => {
+      S.rows.splice(S.rows.indexOf(r), 1);
+      S.rows.splice(S.rows.indexOf(tgt) + (to > from ? 1 : 0), 0, r);
+    });
+    const ni = DR.findIndex(x => x.id === r.id); if (ni >= 0) setSel(ni, 0);
   }
   function moveRow(ri, dir) {
     const r = DR[ri], sib = DR[ri + dir]; if (!sib || sib.section !== r.section) return;

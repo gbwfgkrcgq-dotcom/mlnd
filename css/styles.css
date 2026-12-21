@@ -359,3 +359,9 @@ dialog::backdrop { background: rgba(15, 23, 42, .35); backdrop-filter: blur(2px)
 .env-free small { grid-column: 1 / -1; color: var(--muted); }
 .env-free.good { background: #effaf3; } .env-free.good b { color: #15803d; }
 .env-free.bad { background: #fef2f2; } .env-free.bad b { color: #dc2626; }
+
+/* перетаскивание строк за название */
+.c.nm[data-r] { cursor: grab; }
+body.moving-row, body.moving-row * { cursor: grabbing !important; }
+.rd-up { box-shadow: inset 0 2px 0 #16a34a !important; }
+.rd-down { box-shadow: inset 0 -2px 0 #16a34a !important; }

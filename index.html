@@ -15,6 +15,7 @@
   <div class="brand">3MLND</div>
   <div class="tools">
     <input id="search" class="search" type="search" placeholder="Найти статью…" autocomplete="off">
+    <button id="bView" title="Лента / таблица">⊞ Таблица</button>
     <button id="bToday" title="К текущему периоду">Сегодня</button>
     <button id="bUndo" class="icon" title="Отменить (⌘Z)">↶</button>
     <button id="bRedo" class="icon" title="Повторить (⇧⌘Z)">↷</button>
@@ -33,6 +34,8 @@
   <svg id="chartSvg" aria-label="Остаток по периодам"></svg>
   <div id="chartTip" class="chart-tip" hidden></div>
 </section>
+
+<section id="flow" class="flow" hidden></section>
 
 <footer class="hint">
   <span><kbd>Ввод</kbd> / двойной клик — править</span>

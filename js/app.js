@@ -50,7 +50,7 @@
   }
 
   let S = load();
-  let UI = Object.assign({ collapsed: {}, init: false, svc: false, chart: true, hideEmpty: false }, safeJSON(localStorage.getItem(LSUI)) || {});
+  let UI = Object.assign({ collapsed: {}, init: false, svc: false, chart: true, hideEmpty: false, view: 'flow', flowMonths: 3 }, safeJSON(localStorage.getItem(LSUI)) || {});
   let undo = [], redo = [];
   let C = null, VC = [], DR = [], PCI = {}, FIX = 0, W = null, compact = false;
   let sel = null, editing = null, drag = null, clip = null, query = '';
@@ -188,6 +188,7 @@
     renderTiles();
     renderInspector();
     drawChart();
+    renderFlow();
     $('bUndo').disabled = !undo.length;
     $('bRedo').disabled = !redo.length;
   }
@@ -1560,6 +1561,7 @@
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
     if (mod && e.key.toLowerCase() === 'f') { e.preventDefault(); $('search').focus(); return; }
+    if (UI.view === 'flow') return;
     if (!sel) return;
     if ((mod && e.altKey && e.code === 'KeyM') || (e.shiftKey && e.key === 'F2')) { e.preventDefault(); const f = focusCell(); if (f) openNote(f.ri, f.ci, true); return; }
     if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); sel = { r0: 0, c0: FIX, r1: DR.length - 1, c1: VC.length - 1 }; paintSel(); return; }
@@ -1593,10 +1595,375 @@
     e.preventDefault(); pasteText(e.clipboardData.getData('text/plain'));
   });
 
+  /* ================= лента денег =================
+     Колонки — даты, когда приходят деньги. Под каждым доходом висят траты, которые
+     оплачиваются из него (привязки). Плавающий доход — «может быть» с окном «до …»:
+     пока не пришёл, его траты не в плане. Копилка — статья расходов с целью и сроком:
+     взносы — обычные траты под доходами, итоговая покупка идёт из копилки. */
+  const flow = $('flow');
+  const isIncVal = v => (isNum(v) && v > 0) || (typeof v === 'string' && maybeAmount(v) > 0);
+  const flowRows = () => S.rows.filter(r => r.section === 'expense' && !r.special && !isLifeAuto(r));
+  const perOf = d => { const ps = C.periods; if (d < ps[0].d) return 0; for (let i = 0; i < ps.length; i++) if (d >= ps[i].d && d <= ps[i].end) return i; return ps.length - 1; };
+  const isoD = d => M.iso(d);
+  const winEnd = (r, i) => (r.win && r.win[per(i).key] ? M.parseISO(r.win[per(i).key]) : null);
+  const money = v => (v < 0 ? '−' : '') + fmt(Math.abs(Math.round(v)));
+  const goalOf = r => (r && r.goal && r.goal.target > 0 ? r.goal : null);
+
+  function flowStops() {
+    const inc = S.rows.filter(r => r.section === 'income');
+    const ci = Math.max(0, C.curIdx), horizon = TODAY + (UI.flowMonths || 3) * 30.5;
+    // начинаем с последнего дохода до сегодня; плавающие, что не пришли, — с запасом в два месяца
+    let start = 0;
+    for (let i = ci; i >= 0; i--) if (inc.some(r => isNum(C.V[r.id][i]) && C.V[r.id][i] > 0)) { start = i; break; }
+    const map = new Map();
+    C.periods.forEach((p, i) => {
+      if (p.d > horizon) return;
+      inc.forEach(r => {
+        const v = C.V[r.id][i]; if (!isIncVal(v)) return;
+        const maybe = typeof v === 'string', done = !!(r.done && r.done[p.key]);
+        if (i < start && !(maybe && !done && p.d >= TODAY - 61)) return;
+        if (!map.has(i)) map.set(i, { i, p, incs: [] });
+        map.get(i).incs.push({ r, i, p, v, maybe, done, amt: incomeAmt(r.id, i), end: winEnd(r, i), ls: C.LS[r.id] && C.LS[r.id][i] });
+      });
+    });
+    const stops = [...map.values()].sort((a, b) => a.i - b.i);
+    if (!stops.length || stops[0].i > ci) stops.unshift({ i: ci, p: per(ci), incs: [], now: true });
+    stops.forEach((s, k) => { s.to = k + 1 < stops.length ? stops[k + 1].i : Math.min(C.periods.length, perOf(horizon) + 1); });
+    return stops;
+  }
+  // траты окна, которые ни к чему не привязаны
+  function looseIn(from, to, first) {
+    const out = [];
+    flowRows().forEach(r => {
+      for (let k = first ? Math.min(from, perOf(TODAY - 61)) : from; k < to; k++) {
+        const v = C.V[r.id][k];
+        if (!isNum(v) || v >= 0 || C.D[r.id][k]) continue;
+        const li = C.L[r.id] && C.L[r.id][k];
+        if (li && li.st !== 'orphan') continue;
+        out.push({ row: r.id, i: k, v, orphan: !!li });
+      }
+    });
+    return out.sort((a, b) => a.i - b.i);
+  }
+  const lifeIn = (from, to) => { let s = 0; S.rows.filter(isLifeAuto).forEach(r => { for (let k = from; k < to; k++) { const v = C.V[r.id][k]; if (isNum(v) && !C.D[r.id][k]) s += v; } }); return s; };
+
+  function chipHTML(d, wait) {
+    const r = rowById(d.row); if (!r) return '';
+    const done = C.D[r.id][d.i], g = goalOf(r);
+    const cls = ['fl-chip', done ? 'done' : '', wait ? 'wait' : '', d.orphan ? 'orphan' : '', g ? 'goal' : ''].join(' ');
+    const note = r.notes[per(d.i).key];
+    return `<div class="${cls}" draggable="true" data-row="${r.id}" data-i="${d.i}" title="${esc((note ? note + ' · ' : '') + 'перетащи на другой доход · клик — меню')}">
+      <span class="fl-ck" data-ck="1">${done ? '✓' : ''}</span><span class="fl-nm">${g ? '→ ' : ''}${esc(r.name || 'без названия')}</span><span class="fl-dt">${shortP(d.i)}</span><b>${fmt(Math.abs(d.v))}</b></div>`;
+  }
+
+  function renderFlow() {
+    if (UI.view !== 'flow') { flow.hidden = true; return; }
+    flow.hidden = false;
+    const stops = flowStops(), out = [];
+    // панель
+    out.push(`<div class="fl-bar"><button data-fa="inc">＋ доход</button><button data-fa="exp">＋ трата</button><button data-fa="goal">＋ копилка</button>
+      <span class="fl-sp"></span><label class="fl-hz">вперёд на <select data-fa="hz">${[2, 3, 6, 12].map(m => `<option value="${m}"${(UI.flowMonths || 3) === m ? ' selected' : ''}>${m} мес</option>`).join('')}</select></label></div>`);
+    // копилки
+    const goals = S.rows.filter(r => goalOf(r));
+    if (goals.length) out.push(`<div class="fl-goals">${goals.map(goalHTML).join('')}</div>`);
+    // колонки
+    out.push('<div class="fl-cols">');
+    stops.forEach((s, k) => {
+      const last = s.to - 1, end = per(Math.max(s.i, last)).end;
+      const loose = looseIn(s.i, s.to, k === 0);
+      const life = lifeIn(Math.max(s.i, Math.max(0, C.curIdx)), s.to);
+      const realFree = s.incs.filter(x => !x.maybe).reduce((a, x) => a + x.amt - (x.ls ? x.ls.used : 0), 0) + life;
+      const bal = C.r49[Math.max(s.i, last)];
+      const today = s.i <= C.curIdx && s.to > C.curIdx;
+      out.push(`<section class="fl-col${today ? ' now' : ''}" data-stop="${s.i}">
+        <header class="fl-h"><b>${s.now ? 'Сейчас' : dShortD(s.p.d)}</b><span>${s.to > s.i + 1 || s.now ? 'до ' + dShortD(end + 1) : ''}</span></header>`);
+      s.incs.forEach(x => {
+        const late = x.maybe && !x.done && x.end != null && x.end < TODAY;
+        const left = x.amt - (x.ls ? x.ls.used : 0);
+        out.push(`<div class="fl-inc${x.maybe ? ' maybe' : ''}${x.done ? ' got' : ''}${late ? ' late' : ''}" data-src="${x.r.id}" data-si="${x.i}">
+          <div class="fl-it"><span class="fl-nm">${esc(x.r.name)}</span><b>${x.maybe ? '~' : ''}${fmt(x.amt)}</b></div>
+          <div class="fl-is">${x.done ? '✓ пришли' : x.maybe ? (x.end != null ? (late ? 'должны были до ' : 'жду до ') + dShortD(x.end) : 'может быть') : 'по плану'}
+            <span class="fl-acts">${x.done ? '' : x.maybe ? '<button data-ia="got" class="primary">пришли</button>' : '<button data-ia="ck" title="Отметить: пришли">✓</button>'}<button data-ia="env" title="Раскидать по тратам">✉</button><button data-ia="more" title="Ещё">⋯</button></span></div>
+          ${x.ls ? x.ls.deps.slice().sort((a, b) => a.i - b.i).map(d => chipHTML(d, x.maybe)).join('') : ''}
+          <div class="fl-drop">перетащи сюда трату</div>
+          <div class="fl-left ${x.maybe ? 'wait' : left < 0 ? 'bad' : 'ok'}">${x.maybe ? (x.ls ? 'траты ждут эти деньги' : '') : left < 0 ? `не хватает <b>${fmt(-left)}</b>` : `свободно <b>${fmt(left)}</b>`}</div>
+        </div>`);
+      });
+      if (life) out.push(`<div class="fl-life" title="Еда и бензин считаются сами по дням · выключить — «Ещё»"><span>еда и бензин</span><b>${fmt(-life)}</b></div>`);
+      // покупки из копилок в этом окне
+      goals.forEach(r => { const g = goalOf(r), d = M.parseISO(g.due); if (d >= s.p.d && d <= end) { const st = goalStat(r); out.push(`<div class="fl-buy" title="Деньги берутся из копилки, остаток не трогают">копилка «${esc(r.name)}» → ${fmt(g.target)}${st.short > 0 ? ` · не хватит ${fmt(st.short)}` : ' ✓'}</div>`); } });
+      if (loose.length) out.push(`<div class="fl-loose" data-loose="1"><div class="fl-lh">без источника · ${fmt(-loose.reduce((a, d) => a + d.v, 0))}</div>${loose.map(d => chipHTML(d)).join('')}</div>`);
+      else out.push(`<div class="fl-loose empty" data-loose="1"></div>`);
+      out.push(`<footer class="fl-f"><span>${s.incs.some(x => !x.maybe) ? (realFree < 0 ? `<em class="bad">не хватает ${fmt(-realFree)}</em>` : `свободно ${fmt(realFree)}`) : ''}</span><span title="Остаток по плану на конец окна" class="${isNum(bal) && bal < 0 ? 'bad' : ''}">остаток ${isNum(bal) ? money(bal) : '—'}</span></footer></section>`);
+    });
+    out.push('</div>');
+    flow.innerHTML = out.join('');
+  }
+
+  /* ---------- копилки ---------- */
+  function goalStat(r) {
+    const g = goalOf(r), due = M.parseISO(g.due);
+    let saved = +g.saved0 || 0, plan = 0;
+    C.periods.forEach((p, i) => { if (p.d > due) return; const v = C.V[r.id][i]; if (!isNum(v) || v >= 0) return; if (C.D[r.id][i]) saved -= v; else plan -= v; });
+    return { g, due, saved, plan, short: Math.max(0, g.target - saved - plan) };
+  }
+  function goalHTML(r) {
+    const st = goalStat(r), t = st.g.target;
+    const pS = Math.min(100, st.saved / t * 100), pP = Math.min(100 - pS, st.plan / t * 100);
+    const passed = st.due < TODAY;
+    return `<div class="fl-goal" data-goal="${r.id}"><div class="fl-gt"><b>${esc(r.name)}</b><span>${fmt(t)} к ${dShortD(st.due)}</span></div>
+      <div class="fl-gbar"><i style="width:${pS}%"></i><em style="width:${pP}%"></em></div>
+      <div class="fl-gs"><span>накоплено ${fmt(st.saved)}${st.plan ? ` · запланировано ${fmt(st.plan)}` : ''}</span>
+      ${st.short > 0 ? `<span class="bad">${passed ? 'срок прошёл, ' : ''}не хватает ${fmt(st.short)}</span><button data-ga="split" class="primary">разложить</button>` : '<span class="ok">успеваешь ✓</span>'}<button data-ga="more" title="Ещё">⋯</button></div></div>`;
+  }
+  // доходы до срока, с которых можно откладывать: по одному на дату (самый крупный), ещё не пришедшие
+  function goalIncomes(due) {
+    const out = [];
+    for (let i = Math.max(0, C.curIdx); i < C.periods.length && per(i).d <= due; i++) {
+      let best = null;
+      S.rows.forEach(r => { const v = C.V[r.id][i]; if (r.section === 'income' && isNum(v) && v > 0 && !(r.done && r.done[per(i).key]) && (!best || v > best.v)) best = { r, i, v }; });
+      if (best) out.push(best);
+    }
+    return out;
+  }
+  async function splitGoal(r) {
+    const st = goalStat(r), incs = goalIncomes(st.due);
+    if (!incs.length) { toast('До срока копилки нет доходов с точной суммой'); return; }
+    // по умолчанию — регулярные доходы (зарплаты): статья встречается до срока не меньше двух раз
+    const cnt = {}; incs.forEach(x => { cnt[x.r.id] = (cnt[x.r.id] || 0) + 1; });
+    const reg = incs.some(x => cnt[x.r.id] > 1), on = incs.map(x => !reg || cnt[x.r.id] > 1);
+    const step = n => Math.ceil(st.short / Math.max(1, n) / 500) * 500;
+    const res = await modal('Разложить «' + esc(r.name) + '»', `<p>Не хватает <b>${fmt(st.short)}</b> к ${dShortD(st.due)}. С каких доходов откладывать:</p>
+      <div class="fl-incs">${incs.map((x, k) => `<label class="fl-chk"><input type="checkbox" name="i${k}"${on[k] ? ' checked' : ''}> ${dShortD(per(x.i).d)} · ${esc(x.r.name)} ${fmt(x.v)}</label>`).join('')}</div>
+      <label class="fl-f2">С каждого откладывать <input name="a" value="${step(on.filter(Boolean).length)}" inputmode="numeric" required></label>`,
+    [{ t: 'Отмена', v: '', novalidate: true }, { t: 'Разложить', cls: 'primary', read: f => ({ a: f.a.value, on: incs.map((x, k) => f['i' + k].checked) }) }],
+    f => f.addEventListener('change', e => { if (e.target.type === 'checkbox') f.a.value = step(incs.filter((x, k) => f['i' + k].checked).length); }));
+    if (!res) return;
+    const a = Math.abs(parseInput(res.a)), pick = incs.filter((x, k) => res.on[k]);
+    if (!(a > 0) || !pick.length) return;
+    mutate(`Копилка «${r.name}»: по ${fmt(a)} с ${pick.length} доходов`, () => {
+      let left = st.short;
+      for (const x of pick) {
+        if (left <= 0) break;
+        const put = Math.min(a, left), k = per(x.i).key, cur = has(r.cells, k) && isNum(r.cells[k]) ? r.cells[k] : 0;
+        r.cells[k] = cur - put; (r.links = r.links || {})[k] = { row: x.r.id, key: k }; left -= put;
+      }
+    });
+  }
+  async function editGoal(r) {
+    const rows = flowRows(), g = r ? goalOf(r) || {} : {};
+    const res = await modal(r ? 'Копилка «' + esc(r.name) + '»' : 'Новая копилка', `
+      <label class="fl-f2">На что <input name="n" list="flRows" value="${esc(r ? r.name : '')}" ${r ? 'readonly' : ''} required placeholder="Цветы"></label>
+      <datalist id="flRows">${rows.map(x => `<option value="${esc(x.name)}">`).join('')}</datalist>
+      <label class="fl-f2">Сколько нужно <input name="t" value="${g.target || ''}" inputmode="numeric" required placeholder="200000"></label>
+      <label class="fl-f2">К какой дате <input name="d" type="date" value="${g.due || ''}" required></label>
+      <label class="fl-f2">Уже отложено <input name="s" value="${g.saved0 || ''}" inputmode="numeric" placeholder="0"></label>
+      <p class="fl-hint">Взносы — траты этой статьи под доходами. Сама покупка в срок берётся из копилки и остаток не трогает.</p>`,
+    [{ t: 'Отмена', v: '', novalidate: true }, { t: 'Сохранить', cls: 'primary', read: f => ({ n: f.n.value.trim(), t: f.t.value, d: f.d.value, s: f.s.value }) }]);
+    if (!res || !res.n) return;
+    const t = Math.abs(parseInput(res.t)); if (!(t > 0) || !res.d) { toast('Нужны сумма и дата'); return; }
+    mutate(`Копилка «${res.n}»: ${fmt(t)} к ${res.d}`, () => {
+      let row = r || rows.find(x => (x.name || '').trim().toLowerCase() === res.n.toLowerCase());
+      if (!row) row = newRow('expense', res.n);
+      row.goal = { target: t, due: res.d, saved0: Math.abs(parseInput(res.s)) || 0 };
+    });
+  }
+  function newRow(section, name) {
+    const nr = { id: 'r' + Date.now().toString(36) + uid().slice(0, 3), name, type: section === 'expense' ? 'расход' : '', goal: null, section, auto: null, cells: {}, done: {}, notes: {}, rules: [] };
+    let idx = -1; S.rows.forEach((x, i) => { if (x.section === section) idx = i + 1; });
+    S.rows.splice(idx < 0 ? S.rows.length : idx, 0, nr);
+    return nr;
+  }
+
+  /* ---------- действия с ячейками ленты ---------- */
+  // перенести значение статьи с одного периода на другой (вместе с ✓, комментарием, привязкой, окном)
+  function moveCellKey(r, fromI, toI) {
+    if (fromI === toI) return;
+    const fp = per(fromI), tp = per(toI), v = C.V[r.id][fromI];
+    const done = !!r.done[fp.key], note = r.notes[fp.key], link = r.links && r.links[fp.key], win = r.win && r.win[fp.key];
+    vacate(r, fp); if (r.win) delete r.win[fp.key];
+    const prev = has(r.cells, tp.key) ? r.cells[tp.key] : ruleAt(r, tp) ? ruleAt(r, tp).amount : null;
+    r.cells[tp.key] = isNum(prev) && isNum(v) && prev !== 0 ? prev + v : v;
+    if (done) r.done[tp.key] = true;
+    if (note) r.notes[tp.key] = r.notes[tp.key] ? r.notes[tp.key] + '\n' + note : note;
+    if (link) (r.links = r.links || {})[tp.key] = link;
+    if (win) (r.win = r.win || {})[tp.key] = win;
+    // доход переехал — траты под ним едут за ним, если оказались раньше денег
+    if (r.section === 'income') {
+      const deps = (C.LS[r.id] && C.LS[r.id][fromI] ? C.LS[r.id][fromI].deps : []);
+      S.rows.forEach(x => { if (x.links) for (const k in x.links) if (x.links[k].row === r.id && x.links[k].key === fp.key) x.links[k].key = tp.key; });
+      deps.forEach(d => { if (d.i < toI) { const dr = rowById(d.row); if (dr) moveCellKey(dr, d.i, toI); } });
+    }
+  }
+  function linkTo(rowId, i, srcId, si) {
+    const r = rowById(rowId), sr = rowById(srcId); if (!r || !sr) return;
+    const li = C.L[rowId] && C.L[rowId][i];
+    if (li && li.row === srcId && li.j === si) return;
+    mutate(`${r.name} ${fmt(C.V[rowId][i])}: из ${sr.name} ${dShortD(per(si).d)}${i < si ? ' (сдвинута на дату дохода)' : ''}`, () => {
+      let k = i;
+      if (i < si) { moveCellKey(r, i, si); k = si; }
+      (r.links = r.links || {})[per(k).key] = { row: srcId, key: per(si).key };
+    });
+  }
+  function unlinkAt(rowId, i) { const r = rowById(rowId); if (r && r.links && r.links[per(i).key]) mutate(`${r.name}: отвязана от дохода`, () => { delete r.links[per(i).key]; }); }
+  function toggleDoneAt(rowId, i) {
+    const r = rowById(rowId), k = per(i).key, was = !!r.done[k];
+    mutate(`${cellName(r, per(i))}: ${was ? 'вернули в план' : 'факт ✓'}`, () => { if (was) delete r.done[k]; else r.done[k] = true; });
+    if (!was && r.section === 'income') readyToast([{ r, i }]);
+  }
+  async function askAmount(title, val) {
+    const res = await modal(esc(title), `<label class="fl-f2">Сумма <input name="a" value="${val == null ? '' : val}" inputmode="numeric" required></label>`,
+      [{ t: 'Отмена', v: '', novalidate: true }, { t: 'Готово', cls: 'primary', read: f => f.a.value }], f => setTimeout(() => f.a.select(), 30));
+    if (!res) return null;
+    const v = parseInput(res); return isNum(v) ? Math.abs(v) : null;
+  }
+  async function askDate(title, d, extra) {
+    const res = await modal(esc(title), `<label class="fl-f2">Дата <input name="d" type="date" value="${isoD(d)}" required></label>${extra || ''}`,
+      [{ t: 'Отмена', v: '', novalidate: true }, { t: 'Готово', cls: 'primary', read: f => f.d.value }]);
+    return res ? M.parseISO(res) : null;
+  }
+  async function moveTo(rowId, i) {
+    const r = rowById(rowId), d = await askDate('Перенести «' + r.name + '»', per(i).d); if (d == null) return;
+    const to = perOf(d); if (to === i) return;
+    mutate(`${r.name}: ${dShortD(per(i).d)} → ${dShortD(per(to).d)}`, () => moveCellKey(r, i, to));
+  }
+  async function gotMoney(r, i) {
+    const a = await askAmount(`Пришли: ${r.name}`, incomeAmt(r.id, i)); if (a == null) return;
+    const to = Math.max(0, C.curIdx);
+    mutate(`${r.name}: пришли ${fmt(a)}`, () => {
+      moveCellKey(r, i, to);
+      const k = per(to).key; r.cells[k] = a; r.done[k] = true; if (r.win) delete r.win[k];
+    });
+    readyToast([{ r, i: to }]);
+  }
+  async function makeFloat(r, i) {
+    const d = await askDate(`«${r.name}» — жду до`, winEnd(r, i) || per(i).end, '<p class="fl-hint">Сумма станет «может быть»: пока не придёт, траты под ней не в плане.</p>');
+    if (d == null) return;
+    const k = per(i).key, a = incomeAmt(r.id, i);
+    mutate(`${r.name}: жду ~${fmt(a)} до ${dShortD(d)}`, () => { r.cells[k] = '~' + a; delete r.done[k]; (r.win = r.win || {})[k] = isoD(d); });
+  }
+  function incMenu(r, i, x, y) {
+    const v = C.V[r.id][i], maybe = typeof v === 'string', done = !!r.done[per(i).key];
+    openMenu([
+      { t: '✉ Раскидать по тратам…', f: () => openEnvelope(r.id, i) },
+      maybe ? { t: '✓ Пришли…', f: () => gotMoney(r, i) } : { t: done ? '○ Ещё не пришли' : '✓ Пришли', f: () => toggleDoneAt(r.id, i) },
+      { t: '✎ Сумма…', f: async () => { const a = await askAmount(`${r.name} · ${per(i).full}`, incomeAmt(r.id, i)); if (a != null) mutate(`${r.name}: сумма ${fmt(a)}`, () => { r.cells[per(i).key] = maybe ? '~' + a : a; }); } },
+      { t: '↔ Перенести на дату…', f: () => moveTo(r.id, i) },
+      maybe ? { t: '◷ Жду до…', f: () => makeFloat(r, i) } : { t: '◷ Точной даты нет — жду до…', f: () => makeFloat(r, i) },
+      ...(maybe ? [{ t: '● Точно придёт в эту дату', f: () => mutate(`${r.name}: точно ${fmt(incomeAmt(r.id, i))}`, () => { r.cells[per(i).key] = incomeAmt(r.id, i); if (r.win) delete r.win[per(i).key]; }) }] : []),
+      '-',
+      { t: '⊞ Показать в таблице', f: () => { setView('table'); goToCell(r.id, i); } },
+      { t: 'Удалить доход', cls: 'danger', f: () => mutate(`${cellName(r, per(i))}: удалён`, () => { clearValue(r, per(i)); if (r.win) delete r.win[per(i).key]; }) }
+    ], x, y);
+  }
+  function chipMenu(rowId, i, x, y) {
+    const r = rowById(rowId), li = C.L[rowId] && C.L[rowId][i], done = C.D[rowId][i];
+    openMenu([
+      { t: done ? '○ Вернуть в план' : '✓ Оплачено', f: () => toggleDoneAt(rowId, i) },
+      { t: '✎ Сумма…', f: async () => { const a = await askAmount(`${r.name} · ${per(i).full}`, Math.abs(C.V[rowId][i])); if (a != null) mutate(`${cellName(r, per(i))}: ${fmt(-a)}`, () => { r.cells[per(i).key] = -a; }); } },
+      { t: '↔ Перенести на дату…', f: () => moveTo(rowId, i) },
+      { t: '💬 Комментарий…', f: async () => { const res = await modal(esc(r.name), `<textarea name="t" rows="3" style="width:100%">${esc(r.notes[per(i).key] || '')}</textarea>`, [{ t: 'Отмена', v: null, novalidate: true }, { t: 'Сохранить', cls: 'primary', read: f => f.t.value }]); if (res != null && res !== '') mutate(`${cellName(r, per(i))}: комментарий`, () => { if (res.trim()) r.notes[per(i).key] = res.trim(); else delete r.notes[per(i).key]; }); } },
+      { t: '🔗 Из какого дохода…', f: () => pickSource(rowId, i) },
+      ...(li ? [{ t: '🔗 Отвязать от дохода', f: () => unlinkAt(rowId, i) }] : []),
+      ...(goalOf(r) ? [] : [{ t: '◎ Сделать копилкой…', f: () => editGoal(r) }]),
+      '-',
+      { t: '⊞ Показать в таблице', f: () => { setView('table'); goToCell(rowId, i); } },
+      { t: 'Удалить', cls: 'danger', f: () => mutate(`${cellName(r, per(i))}: удалено`, () => clearValue(r, per(i))) }
+    ], x, y);
+  }
+  async function pickSource(rowId, i) {
+    const r = rowById(rowId), li = C.L[rowId] && C.L[rowId][i], incs = flowStops().flatMap(s => s.incs);
+    const res = await modal(esc(r.name) + ' ' + fmt(Math.abs(C.V[rowId][i])), `<label class="fl-f2">Из какого дохода <select name="s">${incs.map(x => `<option value="${x.r.id}|${x.i}"${li && li.row === x.r.id && li.j === x.i ? ' selected' : ''}>${dShortD(x.p.d)} · ${esc(x.r.name)} ${x.maybe ? '~' : ''}${fmt(x.amt)}</option>`).join('')}</select></label>
+      <p class="fl-hint">Если доход позже траты — трата сдвинется на его дату.</p>`,
+    [{ t: 'Отмена', v: '', novalidate: true }, { t: 'Привязать', cls: 'primary', read: f => f.s.value }]);
+    if (!res) return;
+    const [sid, sj] = res.split('|'); linkTo(rowId, i, sid, +sj);
+  }
+  // новый доход или трата
+  async function addFlow(kind, srcId, si) {
+    const isInc = kind === 'inc', rows = isInc ? S.rows.filter(r => r.section === 'income') : flowRows();
+    const stops = isInc ? [] : flowStops().flatMap(s => s.incs.map(x => x));
+    const res = await modal(isInc ? 'Новый доход' : 'Новая трата', `
+      <label class="fl-f2">${isInc ? 'Откуда' : 'На что'} <input name="n" list="flRows2" required placeholder="${isInc ? 'Стас' : 'Зуб'}"></label>
+      <datalist id="flRows2">${rows.map(x => `<option value="${esc(x.name)}">`).join('')}</datalist>
+      <label class="fl-f2">Сумма <input name="a" inputmode="numeric" required placeholder="30000"></label>
+      <label class="fl-f2">${isInc ? 'Когда' : 'Когда платить'} <input name="d" type="date" value="${isoD(TODAY)}" required></label>
+      ${isInc ? `<label class="fl-chk"><input type="checkbox" name="fl"> Точной даты нет — жду до:</label><label class="fl-f2">&nbsp;<input name="e" type="date" value="${isoD(TODAY + 10)}"></label>`
+        : `<label class="fl-f2">Из какого дохода <select name="s"><option value="">— пока ни из какого —</option>${stops.map(x => `<option value="${x.r.id}|${x.i}"${x.r.id === srcId && x.i === si ? ' selected' : ''}>${esc(x.r.name)} ${x.maybe ? '~' : ''}${fmt(x.amt)} · ${dShortD(x.p.d)}</option>`).join('')}</select></label>`}`,
+    [{ t: 'Отмена', v: '', novalidate: true }, { t: 'Добавить', cls: 'primary', read: f => ({ n: f.n.value.trim(), a: f.a.value, d: f.d.value, fl: isInc && f.fl.checked, e: isInc ? f.e.value : '', s: isInc ? '' : f.s.value }) }]);
+    if (!res || !res.n) return;
+    const a = Math.abs(parseInput(res.a)); if (!(a > 0)) { toast('Нужна сумма'); return; }
+    let i = perOf(M.parseISO(res.d));
+    let src = null; if (res.s) { const [sid, sj] = res.s.split('|'); src = { row: sid, i: +sj }; if (i < src.i) i = src.i; }
+    mutate(`${isInc ? 'Доход' : 'Трата'} «${res.n}» ${fmt(a)} · ${dShortD(per(i).d)}`, () => {
+      const sec = isInc ? 'income' : 'expense';
+      let r = rows.find(x => (x.name || '').trim().toLowerCase() === res.n.toLowerCase()) || newRow(sec, res.n);
+      const k = per(i).key, cur = has(r.cells, k) ? r.cells[k] : null;
+      if (isInc) { r.cells[k] = res.fl ? '~' + (a + (typeof cur === 'string' ? maybeAmount(cur) : 0)) : (isNum(cur) ? cur : 0) + a; if (res.fl && res.e) (r.win = r.win || {})[k] = res.e; }
+      else { r.cells[k] = (isNum(cur) ? cur : 0) - a; if (src) (r.links = r.links || {})[k] = { row: src.row, key: per(src.i).key }; }
+    });
+  }
+
+  flow.addEventListener('click', e => {
+    const t = e.target;
+    const fa = t.closest('[data-fa]'); if (fa && fa.tagName === 'BUTTON') { const k = fa.dataset.fa; if (k === 'goal') editGoal(); else addFlow(k); return; }
+    const chip = t.closest('.fl-chip');
+    if (chip) { const id = chip.dataset.row, i = +chip.dataset.i; if (t.closest('[data-ck]')) toggleDoneAt(id, i); else chipMenu(id, i, e.clientX, e.clientY); return; }
+    const ib = t.closest('[data-ia]'), inc = t.closest('.fl-inc');
+    if (ib && inc) {
+      const r = rowById(inc.dataset.src), i = +inc.dataset.si, a = ib.dataset.ia;
+      if (a === 'ck') toggleDoneAt(r.id, i); else if (a === 'got') gotMoney(r, i); else if (a === 'env') openEnvelope(r.id, i); else incMenu(r, i, e.clientX, e.clientY);
+      return;
+    }
+    const gb = t.closest('[data-ga]'), gl = t.closest('.fl-goal');
+    if (gb && gl) {
+      const r = rowById(gl.dataset.goal);
+      if (gb.dataset.ga === 'split') splitGoal(r);
+      else openMenu([{ t: '✎ Изменить цель…', f: () => editGoal(r) }, { t: '⊞ Взносы в таблице', f: () => { setView('table'); goToCell(r.id, Math.max(0, C.curIdx)); } }, '-', { t: 'Убрать копилку (взносы останутся)', cls: 'danger', f: () => mutate(`«${r.name}» больше не копилка`, () => { r.goal = null; }) }], e.clientX, e.clientY);
+    }
+  });
+  flow.addEventListener('change', e => { if (e.target.dataset.fa === 'hz') { UI.flowMonths = +e.target.value; saveUI(); renderFlow(); } });
+  flow.addEventListener('contextmenu', e => {
+    const chip = e.target.closest('.fl-chip'), inc = e.target.closest('.fl-inc');
+    if (chip) { e.preventDefault(); chipMenu(chip.dataset.row, +chip.dataset.i, e.clientX, e.clientY); }
+    else if (inc) { e.preventDefault(); incMenu(rowById(inc.dataset.src), +inc.dataset.si, e.clientX, e.clientY); }
+  });
+  // перетаскивание трат между доходами
+  let fdrag = null;
+  flow.addEventListener('dragstart', e => {
+    const chip = e.target.closest && e.target.closest('.fl-chip'); if (!chip) return;
+    fdrag = { row: chip.dataset.row, i: +chip.dataset.i };
+    e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', chip.dataset.row);
+    setTimeout(() => { chip.classList.add('dragging'); document.body.classList.add('fl-dragging'); }, 0);
+  });
+  flow.addEventListener('dragend', () => { fdrag = null; document.body.classList.remove('fl-dragging'); flow.querySelectorAll('.dragging,.over').forEach(x => x.classList.remove('dragging', 'over')); });
+  const dropTarget = t => t.closest && (t.closest('.fl-inc') || t.closest('.fl-loose'));
+  flow.addEventListener('dragover', e => {
+    if (!fdrag) return; const z = dropTarget(e.target); if (!z) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+    flow.querySelectorAll('.over').forEach(x => { if (x !== z) x.classList.remove('over'); }); z.classList.add('over');
+  });
+  flow.addEventListener('drop', e => {
+    if (!fdrag) return; const z = dropTarget(e.target); if (!z) return;
+    e.preventDefault(); const d = fdrag; fdrag = null;
+    if (z.classList.contains('fl-inc')) linkTo(d.row, d.i, z.dataset.src, +z.dataset.si);
+    else unlinkAt(d.row, d.i);
+  });
+
+  function setView(v) {
+    UI.view = v; saveUI();
+    document.body.classList.toggle('flowv', v === 'flow');
+    $('bView').textContent = v === 'flow' ? '⊞ Таблица' : '☰ Лента';
+    $('bView').title = v === 'flow' ? 'Открыть таблицу' : 'Открыть ленту денег';
+    sel = null; render();
+    if (v === 'table') scrollToToday(); else window.scrollTo({ left: 0 });
+  }
+  $('bView').onclick = () => setView(UI.view === 'flow' ? 'table' : 'flow');
+
   /* ================= кнопки шапки ================= */
   $('bUndo').onclick = doUndo;
   $('bRedo').onclick = doRedo;
-  $('bToday').onclick = scrollToToday;
+  $('bToday').onclick = () => { if (UI.view === 'flow') { const n = flow.querySelector('.fl-col.now'); if (n) window.scrollTo({ left: Math.max(0, n.getBoundingClientRect().left + window.scrollX - 12), behavior: 'smooth' }); } else scrollToToday(); };
   let searchT;
   $('search').addEventListener('input', e => { clearTimeout(searchT); searchT = setTimeout(() => { query = e.target.value.trim().toLowerCase(); sel = null; render(); }, 120); });
   $('search').addEventListener('keydown', e => { if (e.key === 'Escape') { e.target.value = ''; query = ''; render(); wrap.focus(); } if (e.key === 'Enter' && DR.length) { setSel(0, 0); wrap.focus(); } });
@@ -1665,8 +2032,10 @@
   setInterval(dayCheck, 60000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) dayCheck(); });
 
+  document.body.classList.toggle('flowv', UI.view === 'flow');
+  $('bView').textContent = UI.view === 'flow' ? '⊞ Таблица' : '☰ Лента';
   render();
-  scrollToToday();
+  if (UI.view !== 'flow') scrollToToday();
   wrap.focus({ preventScroll: true });
   window.__mlnd = { get S() { return S; }, get C() { return C; }, compute: () => M.compute(S, TODAY) };
 })();
